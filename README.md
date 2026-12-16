@@ -85,9 +85,10 @@ Both editions of pre.dev Browser Agents are in this server, and your agent picks
 | `chrome_tabs` | List open tabs grouped by profile |
 | `chrome_open` | Open a URL in a specific profile, in the background by default so you are not interrupted; returns once the page has loaded |
 | `chrome_navigate` | Load a URL in a tab, or go back, forward or reload |
-| `chrome_snapshot` | List the clickable and typeable elements on a page as short refs (`[e1]`, `[e2]`, ...), with each link's address (tracking parameters removed) |
+| `chrome_snapshot` | List the clickable and typeable elements on a page as refs valid until the next scan or target change, with each link's address (tracking parameters removed) |
 | `chrome_click` | Click by ref, CSS selector, visible text or coordinates, with real mouse events |
 | `chrome_type` | Type into inputs, text areas, rich editors and dropdowns |
+| `chrome_fill_form` | Fill up to 12 non-sensitive fields from a single snapshot in order. Returns per-field outcomes and leaves submission separate |
 | `chrome_act` | Click or type into an element described in plain words, in one call ([plain-words actions](#plain-words-actions)) |
 | `chrome_press` | Press keys and shortcuts (`Enter`, `Tab`, `cmd+a`, `shift+Tab`) |
 | `chrome_scroll` | Scroll the page or bring an element into view |

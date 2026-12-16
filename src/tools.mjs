@@ -567,8 +567,33 @@ function read(opts) {
 }
 // peek: list the elements without replacing the refs the agent got from its last snapshot.
 // strict: for what goes to pre.dev, link targets lose token-like query values.
+function identity(el) {
+  return JSON.stringify([el.tagName, el.type, roleOf(el), nameOf(el), el.href, el.getAttribute('name'), el.id,
+    el.getAttribute('formaction'), el.form?.action, el.getAttribute('aria-expanded'), el.getAttribute('aria-checked')]);
+}
+const modal = doc => [...doc.querySelectorAll('[aria-modal=true],[role=dialog],dialog[open]')].filter(visible).at(-1);
+function binding(el, hit, dialogs) {
+  const doc = el.ownerDocument;
+  return { el, hit, doc, url: doc.URL, topUrl: document.URL, frame: doc.defaultView?.frameElement, root: el.getRootNode?.(),
+    dialog: dialogs.get(doc), topDialog: dialogs.get(document), signature: identity(el) };
+}
+function resolve(b) {
+  if (!b) return { error: 'Stale reference. Call chrome_snapshot again.' };
+  const { el, hit, doc, url, frame, root, dialog, topDialog, signature } = b;
+  if (!el.isConnected || !hit.isConnected || el.ownerDocument !== doc || doc.URL !== url || b.topUrl !== document.URL ||
+      (frame && (!frame.isConnected || frame.contentDocument !== doc)) || el.getRootNode?.() !== root ||
+      dialog !== modal(doc) || topDialog !== modal(document) || signature !== identity(el) ||
+      (hit !== el && hit.__agentInput !== el)) return { error: 'Target changed. Call chrome_snapshot again.' };
+  if (disabled(el) || disabled(hit))
+    return { error: 'Target disabled.' };
+  return { el: hit };
+}
 function snapshot(max, peek, strict) {
   const refs = new Map();
+  // Peek ids are never actionable. Each actionable scan has an opaque namespace.
+  const dialogs = new Map();
+  if (!peek) dialogs.set(document, modal(document));
+  const generation = peek ? '' : String(crypto.getRandomValues(new BigUint64Array(1))[0] % 100000000000000n) + '0';
   if (!peek) window.__agentRefs = refs;
   const found = new Set();
   collect(document, found);
@@ -600,8 +625,11 @@ function snapshot(max, peek, strict) {
   }
   const lines = [];
   keep.forEach((row, i) => {
-    const el = row.el, ref = 'e' + (i + 1);
-    refs.set(ref, row.hit);
+    const el = row.el, ref = 'e' + generation + (i + 1);
+    if (!peek) {
+      if (!dialogs.has(el.ownerDocument)) dialogs.set(el.ownerDocument, modal(el.ownerDocument));
+      refs.set(ref, binding(el, row.hit, dialogs));
+    }
     if (row.hit !== el) row.hit.__agentInput = el;
     const role = roleOf(el);
     let extra = '';
@@ -615,6 +643,7 @@ function snapshot(max, peek, strict) {
       const v = el.getAttribute(a);
       if (v !== null) extra += ' [' + a.slice(5) + '=' + v + ']';
     }
+    if (strict && el === el.getRootNode?.()?.activeElement) extra += ' [focused]';
     if (el.disabled || el.getAttribute('aria-disabled') === 'true') extra += ' [disabled]';
     if (el.tagName === 'A' && el.href) extra += ' → ' + shortHref(el.href, strict);
     if (!row.onscreen) extra += ' (offscreen)';
@@ -631,59 +660,122 @@ function snapshot(max, peek, strict) {
   const more = rows.length - keep.length;
   return head + (lines.join('\n') || '(no interactive elements)') + (more > 0 ? '\n… ' + more + ' more offscreen; scroll or pass a larger max' : '');
 }
-function deepQuery(root, selector) {
-  const hit = root.querySelector(selector);
-  if (hit) return hit;
-  for (const el of root.querySelectorAll('*')) {
-    if (el.shadowRoot) { const inner = deepQuery(el.shadowRoot, selector); if (inner) return inner; }
+function collectSelector(root, selector, hits) {
+  for (const el of root.querySelectorAll(selector)) {
+    hits.push(el);
+    if (hits.length > 1) return;
   }
-  return null;
+  for (const node of root.querySelectorAll('*')) {
+    if (node.shadowRoot) collectSelector(node.shadowRoot, selector, hits);
+    if (hits.length > 1) return;
+  }
+}
+function disabled(el) {
+  return el.disabled || el.matches?.(':disabled') ||
+    el.closest?.('[inert],[aria-disabled=true],[aria-hidden=true]') || el.getAttribute('aria-disabled') === 'true';
 }
 function find(q) {
   if (q.ref) {
-    const el = window.__agentRefs?.get(q.ref);
-    if (!el || !el.isConnected) return { error: 'Ref ' + q.ref + ' is gone (the page changed). Call chrome_snapshot again.' };
-    return { el };
+    return resolve(window.__agentRefs?.get(q.ref));
   }
   if (q.selector) {
-    const el = deepQuery(document, q.selector);
+    const hits = [];
+    collectSelector(document, q.selector, hits);
+    if (hits.length > 1) return { error: 'Ambiguous selector. Use a unique snapshot ref.' };
+    const el = hits[0];
     return el ? { el } : { error: 'Nothing matches selector ' + q.selector };
   }
   if (q.text) {
-    if (!window.__agentRefs) snapshot(400);
-    const want = clean(q.text).toLowerCase();
-    const els = [...window.__agentRefs.values()].filter(e => e.isConnected);
-    const nm = e => nameOf(e.__agentInput || e).toLowerCase();
-    const exact = els.filter(e => nm(e) === want);
-    const partial = els.filter(e => nm(e).includes(want));
-    const el = exact[0] || partial[0];
-    return el ? { el } : { error: 'No interactive element named ' + JSON.stringify(q.text) + '. Call chrome_snapshot to see what is there.' };
+    snapshot(Infinity);
+    const want = clean(q.text).normalize('NFKC').toLowerCase();
+    const rows = [...window.__agentRefs.values()];
+    const nm = b => nameOf(b.el).normalize('NFKC').toLowerCase();
+    const exact = rows.filter(b => nm(b) === want);
+    const matches = exact.length ? exact : rows.filter(b => nm(b).includes(want));
+    if (!want || matches.length !== 1) return { error: 'Missing or ambiguous target. Use an explicit snapshot ref.' };
+    return resolve(matches[0]);
   }
   return { error: 'Pass ref (from chrome_snapshot), selector, or text.' };
 }
-function point(q) {
+// Keep the exact node in the page, never serialize it or a page value to the caller.
+let pointer, typing;
+function point(q, token, scroll = true) {
   const f = find(q);
   if (f.error) return f;
   const el = f.el;
-  el.scrollIntoView({ block: 'center', inline: 'center', behavior: 'instant' });
+  if (disabled(el)) return { error: 'Target disabled.' };
+  if (!visible(el)) return { error: 'Target is hidden.' };
+  if (scroll) el.scrollIntoView({ block: 'center', inline: 'center', behavior: 'instant' });
+  return hitPoint(el, q, token);
+}
+function hitPoint(el, q, token) {
   const r = topRect(el);
   if (r.w < 1 || r.h < 1) return { error: 'Element is not visible: ' + describe(el) };
   const x = r.x + r.w / 2, y = r.y + r.h / 2;
   let covered = null;
-  if (el.ownerDocument === document) {
-    let hit = document.elementFromPoint(x, y);
-    while (hit?.shadowRoot) { const inner = hit.shadowRoot.elementFromPoint(x, y); if (!inner || inner === hit) break; hit = inner; }
-    if (hit && !contains(el, hit) && !contains(hit, el)) covered = describe(hit);
+  // Check the local hit and each embedding frame. An overlay on a parent
+  // document otherwise receives the click meant for its child.
+  for (let node = el; node; node = node.ownerDocument.defaultView.frameElement) {
+    const box = topRect(node);
+    const rect = node.getBoundingClientRect();
+    const localX = x - box.x + rect.left, localY = y - box.y + rect.top;
+    let hit = node.ownerDocument.elementFromPoint(localX, localY);
+    while (hit?.shadowRoot) { const inner = hit.shadowRoot.elementFromPoint(localX, localY); if (!inner || inner === hit) break; hit = inner; }
+    if (!hit || !contains(node, hit)) { covered = hit ? describe(hit) : 'outside the page'; break; }
+    if (node.ownerDocument === document) break;
   }
+  if (covered) return { error: 'Target covered by ' + covered + '. Inspect the page before clicking.' };
+  if (token) pointer = { token, el, q, x, y, signature: identity(el), url: document.URL };
   return { x, y, desc: describe(el), covered, select: el.tagName === 'SELECT' };
 }
-function focus(q, clear) {
+function ready(token) {
+  const p = pointer;
+  if (!p || p.token !== token || !p.el.isConnected || document.URL !== p.url ||
+      find(p.q).el !== p.el || identity(p.el) !== p.signature) return false;
+  const pos = point(p.q, undefined, false);
+  return !pos.error && Math.abs(p.x - pos.x) < 0.5 && Math.abs(p.y - pos.y) < 0.5;
+}
+function focused(el) {
+  for (let node = el; node;) {
+    const root = node.getRootNode();
+    if (root.activeElement !== node) return false;
+    if (root === document) return true;
+    node = root.host || root.defaultView?.frameElement;
+  }
+  return false;
+}
+function writable(el) {
+  return el.isConnected && !disabled(el) && !el.readOnly && el.getAttribute('aria-readonly') !== 'true' &&
+    visible(el) && !hitPoint(el).error;
+}
+function typingReady(q, token) {
+  const el = typing?.el;
+  return !!el && typing.token === token && el === find(q).el &&
+    typing.url === document.URL && identity(el) === typing.signature && writable(el) &&
+    (el.tagName === 'SELECT' || focused(el));
+}
+function fileField(q) {
+  if (q.ref || q.selector || q.text) {
+    const f = find(q);
+    if (f.error) throw Error(f.error);
+    return f.el.matches('input[type=file]') ? f.el : null;
+  }
+  const inputs = document.querySelectorAll('input[type=file]');
+  if (inputs.length !== 1) throw Error('Expected one file input. Specify a unique picker or field.');
+  return inputs[0];
+}
+function focus(q, clear, token, allowPassword) {
   const f = find(q);
   if (f.error) return f;
   const el = f.el;
   el.scrollIntoView({ block: 'center', inline: 'center', behavior: 'instant' });
+  if (!writable(el)) return { error: 'Field hidden, disabled, covered or read-only.' };
+  if (el.type === 'password' && !allowPassword) return { error: 'Password entry requires the user.' };
+  typing = { el, token, signature: identity(el), url: document.URL };
   if (el.tagName === 'SELECT') return { kind: 'select', desc: describe(el) };
+  if (el.readOnly || (!el.isContentEditable && !['INPUT', 'TEXTAREA'].includes(el.tagName))) return { error: 'Target is not editable.' };
   el.focus();
+  if (!typingReady(q, token)) return { error: 'Field changed or lost focus.' };
   const isPassword = el.tagName === 'INPUT' && el.type === 'password';
   if (clear && 'value' in el && el.value) {
     let selected = false;
@@ -703,26 +795,54 @@ function focus(q, clear) {
   }
   return { kind: 'text', desc: describe(el), isPassword };
 }
+function checkFields(refs) {
+  for (const ref of refs) {
+    const result = fieldState({ ref }, undefined, true);
+    if (result.error) return { ref, error: result.error };
+  }
+  return { ok: true };
+}
+function fieldState(q, expected, grouped) {
+  const f = find(q);
+  if (f.error) return f;
+  const el = f.el;
+  if (grouped && /credit.?card|billing|routing.?number|bank.?account|iban|debit|cc-|payment/i.test(nameOf(el) + ' ' + (el.autocomplete || ''))) return { error: 'Payment fields require manual entry.' };
+  if (grouped && (secretField(el) || !['INPUT','TEXTAREA','SELECT'].includes(el.tagName) ||
+      (el.tagName === 'INPUT' && !['text','email','search','url','tel','number'].includes(el.type)) ||
+      el.readOnly || el.multiple)) return { error: 'Use a non-sensitive editable field.' };
+  if (expected === undefined) return { focused: focused(el) };
+  const accepted = el.tagName === 'SELECT'
+    ? [el.value, clean(el.selectedOptions[0]?.text)].some(v => v.toLowerCase() === clean(expected).toLowerCase())
+    : (el.isContentEditable ? el.innerText : el.value) === expected;
+  if (!accepted || el.getAttribute('aria-invalid') === 'true' || el.validity?.valid === false)
+    return { error: 'Value rejected or changed. Inspect the form.' };
+  return { ok: true };
+}
 function valueOf(q) {
   const f = find(q);
-  if (f.error) return '';
+  if (f.error) return null;
   const el = f.el;
   if (secretField(el)) return '••••';
   return clean(el.isContentEditable ? el.innerText : el.value).slice(0, 200);
 }
-function selectOption(q, text) {
+function selectOption(q, text, token) {
+  if (!typingReady(q, token)) return { error: 'Select changed or unavailable.' };
   const f = find(q);
   if (f.error) return f;
   const el = f.el, want = clean(text).toLowerCase();
-  const opt = [...el.options].find(o => clean(o.text).toLowerCase() === want || o.value.toLowerCase() === want)
-    || [...el.options].find(o => clean(o.text).toLowerCase().includes(want));
+  const options = [...el.options];
+  const exact = options.filter(o => clean(o.text).toLowerCase() === want || o.value.toLowerCase() === want);
+  const matches = exact.length ? exact : options.filter(o => clean(o.text).toLowerCase().includes(want));
+  if (matches.length > 1 || !want) return { error: 'Ambiguous option. Use its full label.' };
+  const opt = matches[0];
   if (!opt) return { error: 'No option ' + JSON.stringify(text) + '. Options: ' + [...el.options].map(o => clean(o.text)).join(' | ').slice(0, 400) };
-  el.value = opt.value;
+  if (el.multiple || opt.disabled || opt.closest('optgroup[disabled]')) return { error: 'Multiple select or disabled option.' };
+  el.selectedIndex = opt.index;
   el.dispatchEvent(new Event('input', { bubbles: true }));
   el.dispatchEvent(new Event('change', { bubbles: true }));
   return { desc: describe(el), chosen: clean(opt.text) };
 }
-window.__agent = { snapshot, point, focus, valueOf, selectOption, read, noMatch };
+window.__agent = { snapshot, point, ready, fileField, focus, typingReady, checkFields, fieldState, valueOf, selectOption, read, noMatch };
 })();`;
 // Pages keep the injected helpers; a changed source gets a new version and is re-injected.
 const PAGE_LIB = PAGE_LIB_SOURCE.replaceAll('__LIBVER__', crypto.createHash('sha1').update(PAGE_LIB_SOURCE).digest('hex').slice(0, 12));
@@ -765,9 +885,11 @@ async function pressKeys(session, combos) {
   }
 }
 
-async function click(session, x, y, count = 1) {
+async function click(session, x, y, count = 1, token) {
   await chrome.send('Input.dispatchMouseEvent', { type: 'mouseMoved', x, y }, session);
   for (let i = 1; i <= count; i++) {
+    if (token && !await inPage(session, 'ready(' + JSON.stringify(token) + ')'))
+      throw new Error('Target changed after hover. Inspect it again.');
     await chrome.send('Input.dispatchMouseEvent', { type: 'mousePressed', x, y, button: 'left', clickCount: i }, session);
     await chrome.send('Input.dispatchMouseEvent', { type: 'mouseReleased', x, y, button: 'left', clickCount: i }, session);
   }
@@ -780,17 +902,17 @@ function docState(session) {
 }
 
 // Waits for whatever an action set off, without assuming it did anything. A new page gets the full
-// load wait; on the same page, scripts get up to 2 s to finish showing the change (it returns as soon
-// as the page has been still for 300 ms). history: a back/forward move gets up to 3 s to land first.
+// load wait; on the same page, allow a short quiet window for scripts and up to 2 s for ongoing changes.
+// This is a settling hint. Call chrome_wait for a specific condition. history: a back/forward move gets up to 3 s to land first.
 async function settle(session, before, history = false) {
-  await sleep(history ? 50 : 150);
+  await sleep(history ? 50 : 60);
   const end = Date.now() + (history ? 3000 : 2000);
   while (Date.now() < end) {
     const [url, doc] = await docState(session);
     if (doc !== before[1]) return waitForLoad(session);
     if (!history || url !== before[0]) {
       const state = await evaluate(session, SETTLE_POLL(), 3000).catch(() => null);
-      if (state && state[1] >= 300) return true;
+      if (state && state[0] === 'complete' && state[1] >= (history ? 300 : 100)) return true;
     }
     await sleep(100);
   }
@@ -812,27 +934,28 @@ function target(args) {
 // They are the only tools that send page content off this machine; everything else runs locally.
 const KEY_HELP = 'Plain-words actions need a pre.dev account (free). Sign in by running `npx -y @predotdev/mcp login` in a terminal: it opens pre.dev in the browser and saves the key for every agent, no restart needed. Until then, use chrome_snapshot refs with chrome_click and chrome_type.';
 
-async function predev(ctx, route, body) {
+async function predev(ctx, route, body, end = Date.now() + 60000) {
   if (!ctx.apiKey) throw new Error(KEY_HELP);
   const url = `${(ctx.apiUrl || 'https://api.pre.dev').replace(/\/+$/, '')}/v1${route}`;
   for (let attempt = 0; attempt < 3; attempt++) {
+    if (Date.now() >= end) throw new Error('Timed out waiting for page check.');
     let response;
     try {
       response = await fetch(url, {
         method: 'POST',
         headers: { Authorization: `Bearer ${ctx.apiKey}`, 'Content-Type': 'application/json', 'User-Agent': `predev-mcp/${core.version}` },
         body: JSON.stringify(body),
-        signal: AbortSignal.timeout(20000),
+        signal: AbortSignal.timeout(Math.max(1, Math.floor(Math.min(20000, end - Date.now())))),
       });
     } catch (error) {
       if (attempt === 2) throw new Error(`Could not reach pre.dev (${error.message}). Use chrome_snapshot refs instead.`);
-      await sleep(500 * 2 ** attempt);
+      await sleep(Math.max(0, Math.min(end - Date.now(), 500 * 2 ** attempt)));
       continue;
     }
     if (response.ok) return response.json();
     const payload = await response.json().catch(() => ({}));
     if (response.status === 429 && attempt < 2) {
-      await sleep(Math.min(Number(response.headers.get('retry-after')) || 2, 10) * 1000);
+      await sleep(Math.max(0, Math.min(end - Date.now(), (Number(response.headers.get('retry-after')) || 2) * 1000, 10000)));
       continue;
     }
     if (response.status === 401) throw new Error('pre.dev rejected the saved key. Sign in again by running `npx -y @predotdev/mcp login` in a terminal.');
@@ -856,27 +979,45 @@ function plainWords(args, names) {
 }
 
 // Picks the element a plain-words description refers to from the page's interactive elements.
-async function matchElement(session, description, ctx) {
-  if (!ctx.apiKey) throw new Error(KEY_HELP);
+async function matchElement(session, description, ctx, action) {
   const snap = await inPage(session, 'snapshot(400, false, true)', 20000);
   const elements = snap.split('\n').map(line => line.match(/^\[(e\d+)\] (.*)$/)).filter(Boolean).map(m => ({ ref: m[1], text: m[2] }));
   if (!elements.length) throw new Error('No interactive elements on this page.');
+  if (action === 'type') {
+    for (let i = elements.length - 1; i >= 0; i--)
+      if (!/^(textbox|searchbox|combobox|select|spinbutton)\b/.test(elements[i].text)) elements.splice(i, 1);
+  }
+  if (!elements.length) throw new Error('No editable target. Inspect the page.');
   const page = snap.split('\n').filter(line => !line.startsWith('[')).join('\n');
-  const answer = await predev(ctx, '/browser/locate', { description, page, elements });
-  const list = (answer.candidates || []).map(c => `[${c.ref}] ${c.text} (p=${Number(c.confidence).toFixed(2)})`).join('\n');
-  return { ref: answer.ref || null, desc: answer.text, p: Number(answer.confidence) || 0, list };
+  const norm = s => s.normalize('NFKC').toLowerCase().trim().replace(/\s+/g, ' ');
+  const exact = elements.filter(el => {
+    const name = el.text.match(/^\S+ ("(?:\\.|[^"\\])*")/);
+    return name && norm(JSON.parse(name[1])) === norm(description);
+  });
+  if (exact.length > 1 || exact.some(el => el.text.includes('[disabled]')) || snap.includes(' more offscreen;'))
+    return { ref: null, list: exact.slice(0, 5).map(e => '[' + e.ref + '] ' + e.text).join('\n') };
+  if (exact.length === 1 && norm(description).length < 80 && !page.includes('Open dialog:'))
+    return { ref: exact[0].ref, desc: exact[0].text, p: 1 };
+  // Compact ids keep the snapshot namespace local.
+  const pool = elements.map((e,i) => ({ ref: 'e' + (i+1), text: e.text.replace(/ value="(?:\\.|[^"\\])*"/g, '').replace(/ → .*/, '').slice(0,300) }));
+  const answer = await predev(ctx, '/browser/locate', { description, page, elements: pool });
+  const original = id => elements[pool.findIndex(e => e.ref === id)];
+  const chosen = original(answer.ref);
+  const list = (answer.candidates || []).map(c => `[${original(c.ref)?.ref}] ${c.text} (p=${Number(c.confidence).toFixed(2)})`).join('\n');
+  return { ref: chosen && !chosen.text.includes('[disabled]') && Number.isFinite(answer.confidence) && answer.confidence >= 0.5 && answer.confidence <= 1 ? chosen.ref : null, desc: chosen?.text, p: Number(answer.confidence) || 0, list };
 }
 
 // What a plain-words wait checks: the page's text and its interactive elements, since an empty field
 // or an icon button has no text of its own. Elements go first: pre.dev reads the first 12,000 characters.
-async function pageState(session) {
+async function pageState(session, end) {
   const [title, href, dialog, text] = await evaluate(session, `(() => {
     const dialog = [...document.querySelectorAll('[role=dialog],[aria-modal=true],dialog[open],[role=alert]')].map(d => d.innerText).join('\\n').slice(0, 1500);
     return [document.title, location.href, dialog, document.body ? document.body.innerText : ''];
-  })()`, 10000);
+  })()`, Math.max(1, end - Date.now()));
   const head = `Title: ${title}\nURL: ${redactUrl(href)}${dialog ? `\nDialog/alert: ${dialog}` : ''}`;
-  const snap = await inPage(session, 'snapshot(150, true, true)', 10000).catch(() => '');
+  const snap = await inPage(session, 'snapshot(150, true, true)', Math.max(1, end - Date.now()));
   const elements = String(snap).split('\n').filter(line => /^\[e\d+\] /.test(line)).map(line => line.replace(/^\[e\d+\] /, '- ')).join('\n').slice(0, 3000);
+  if (!elements && !dialog && !text.trim()) throw new Error('No observable page content. Condition unknown.');
   const room = Math.min(8000, Math.max(2000, 11500 - head.length - elements.length));
   return `${head}${elements ? `\nInteractive elements:\n${elements}` : ''}\n\nText:\n${text.slice(0, room)}`;
 }
@@ -980,7 +1121,7 @@ const TOOLS = [
   },
   {
     name: 'chrome_snapshot',
-    description: 'List the interactive elements of a tab as [e1], [e2]... refs (role, name, value, state, and the URL each link goes to), plus headings and any open dialog. Refs feed chrome_click and chrome_type; take a new snapshot after the page changes. Use it to get the URLs behind links, such as product pages in search results.',
+    description: 'List the interactive elements of a tab as snapshot-specific refs (role, name, value, state, and the URL each link goes to), plus headings and any open dialog. Refs feed chrome_click and chrome_type; take a new snapshot after the page changes. Use it to get the URLs behind links, such as product pages in search results.',
     inputSchema: {
       type: 'object', required: ['tab'],
       properties: { tab: { type: 'string' }, max: { type: 'number', description: 'Max elements (default 200).' } },
@@ -1007,8 +1148,13 @@ const TOOLS = [
       const before = await docState(session);
       let what = `(${args.x}, ${args.y})`, note = '';
       let { x, y } = args;
-      if (x === undefined || y === undefined) {
-        const hit = await inPage(session, `point(${target(args)})`);
+      const coords = Number.isFinite(x) && Number.isFinite(y);
+      if ((x !== undefined || y !== undefined) !== coords ||
+          [args.ref, args.selector, args.text, coords].filter(Boolean).length !== 1)
+        throw new Error('Pass exactly one target or a coordinate pair.');
+      const token = coords ? undefined : crypto.randomUUID();
+      if (!coords) {
+        const hit = await inPage(session, `point(${target(args)},${JSON.stringify(token)})`);
         if (hit.error) throw new Error(hit.error);
         ({ x, y } = hit);
         what = hit.desc;
@@ -1016,7 +1162,7 @@ const TOOLS = [
         // A click only opens a dropdown's list; arrow keys and option clicks don't reach it in every Chrome.
         if (hit.select) note += `\nNote: this is a dropdown. To pick an option, call chrome_type with this element and the option's text.`;
       }
-      await click(session, x, y, args.double ? 2 : 1);
+      await click(session, x, y, args.double ? 2 : 1, token);
       await settle(session, before);
       return `Clicked ${what}${note}\n${await pageLine(info, session)}`;
     },
@@ -1037,19 +1183,71 @@ const TOOLS = [
       const q = target(args.ref || args.selector ? args : { ...args, text: undefined });
       if (q === '{}') throw new Error('Pass ref (from chrome_snapshot) or selector for the field.');
       const before = await docState(session);
-      const field = await inPage(session, `focus(${q}, ${args.clear !== false})`);
+      const token = JSON.stringify(crypto.randomUUID());
+      const field = await inPage(session, `focus(${q}, ${args.clear !== false}, ${token}, ${!!isLocalDev(before[0])})`);
       if (field.error) throw new Error(field.error);
       if (field.kind === 'select') {
-        const picked = await inPage(session, `selectOption(${q}, ${JSON.stringify(args.text)})`);
+        const picked = await inPage(session, `selectOption(${q}, ${JSON.stringify(args.text)}, ${token})`);
         if (picked.error) throw new Error(picked.error);
+        await sleep(80);
+        const retained = await inPage(session, 'fieldState(' + q + ',' + JSON.stringify(picked.chosen) + ')');
+        if (!retained.ok || !await inPage(session, 'typingReady(' + q + ',' + token + ')'))
+          throw new Error('Selection changed or rejected. Inspect the page.');
         return `Selected "${picked.chosen}" in ${picked.desc}`;
       }
       if (field.isPassword && !isLocalDev(before[0])) throw new Error('Refusing to type into a password field outside local dev sites; the user should enter it.');
+      if (!await inPage(session, 'typingReady(' + q + ',' + token + ')')) throw new Error('Target changed or lost focus before typing.');
       if (args.text) await chrome.send('Input.insertText', { text: args.text }, session);
       else if (args.clear !== false) await pressKeys(session, 'Backspace');
+      if (args.submit) {
+        await sleep(80);
+        if (args.clear !== false && !(await inPage(session, 'fieldState(' + q + ',' + JSON.stringify(args.text) + ')')).ok)
+          throw new Error('Field did not accept this value. Submit skipped.');
+        if (!await inPage(session, 'typingReady(' + q + ',' + token + ')')) throw new Error('Target lost focus. Submit skipped.');
+      }
       if (args.submit) { await pressKeys(session, 'Enter'); await settle(session, before); }
       const value = args.submit ? null : await inPage(session, `valueOf(${q})`).catch(() => null);
+      if (!args.submit && value == null) throw new Error('Input outcome unknown. Inspect the field before retrying.');
       return `Typed into ${field.desc}${value !== null ? `; value is now ${JSON.stringify(value)}` : ' and pressed Enter'}\n${await pageLine(info, session)}`;
+    },
+  },
+  {
+    name: 'chrome_fill_form',
+    description: 'Fill up to 12 ordinary text or select fields by snapshot ref in order. Stops at the first change or rejected value. No passwords, payments or submission. Inspect the page before retrying.',
+    inputSchema: {
+      type: 'object', required: ['tab', 'fields'], additionalProperties: false,
+      properties: {
+        tab: { type: 'string' },
+        fields: { type: 'array', minItems: 1, maxItems: 12, items: {
+          type: 'object', required: ['ref','text'], additionalProperties: false,
+          properties: { ref: { type: 'string' }, text: { type: 'string', maxLength: 2000 } },
+        } },
+      },
+    },
+    async run({ tab, fields, submit = false }) {
+      if (submit || !Array.isArray(fields) || !fields.length || fields.length > 12 ||
+          fields.some(f => !/^e\d+$/.test(f?.ref) || typeof f.text !== 'string' || f.text.length > 2000 || f.submit) ||
+          new Set(fields.map(f => f.ref)).size !== fields.length) throw new Error('Use 1–12 distinct field refs without submit.');
+      const session = await chrome.session(findTab(tab).targetId);
+      const type = TOOLS.find(t => t.name === 'chrome_type');
+      const state = f => 'fieldState(' + target({ ref: f.ref }) + ',';
+      const results = fields.map(({ ref }) => ({ ref, status: 'skipped' }));
+      const initial = await inPage(session, 'checkFields(' + JSON.stringify(fields.map(f => f.ref)) + ')');
+      if (initial.error) throw new Error('No fields entered. ' + initial.ref + ': ' + initial.error);
+      for (const [i,f] of fields.entries()) {
+        try {
+          const check = await inPage(session, state(f) + 'undefined,true)');
+          if (check.error) { results[i].status = 'changed'; break; }
+          await type.run({ tab, ref: f.ref, text: f.text, clear: true });
+          const verified = await inPage(session, state(f) + JSON.stringify(f.text) + ',true)');
+          if (!verified.ok) { results[i].status = 'unverified'; break; }
+          results[i].status = 'filled';
+        } catch {
+          results[i].status = 'unverified';
+          break;
+        }
+      }
+      return JSON.stringify({ fields: results, submitted: false });
     },
   },
   {
@@ -1070,9 +1268,12 @@ const TOOLS = [
       if (!description) throw new Error('chrome_act needs "target": the element in plain words, e.g. {"tab":"AB12CD","target":"the Search button"}.');
       const info = findTab(tab);
       const session = await chrome.session(info.targetId);
-      const match = await matchElement(session, description, ctx);
+      const match = await matchElement(session, description, ctx, action);
       if (!match.ref) throw new Error(`Not sure which element "${description}" means. Likely:\n${match.list || '(none)'}\nPass one of these refs to chrome_click / chrome_type.`);
+      if (!['find','click','type'].includes(action) || (action === 'type' && typeof text !== 'string')) throw new Error('Choose find, click or type with a text value.');
       if (action === 'find') return `Found [${match.ref}] ${match.desc} (p=${match.p.toFixed(2)})`;
+      if (submit || /\b(send|pay|purchase|buy|order now|delete|remove|transfer|confirm|publish|submit|sign out)\b/i.test(description + ' ' + match.desc))
+        throw new Error('Use an explicit snapshot ref for this action.');
       const tool = TOOLS.find(t => t.name === (action === 'type' ? 'chrome_type' : 'chrome_click'));
       const result = await tool.run({ tab, ref: match.ref, text, submit, clear }, ctx);
       return `Matched [${match.ref}] ${match.desc} (p=${match.p.toFixed(2)})\n${result}`;
@@ -1198,28 +1399,58 @@ const TOOLS = [
         }
         return `Page is still changing after ${timeout}s (live content, such as a ticker or video, can keep it busy); read it now.\n${await pageLine(info, session)}`;
       }
-      if (condition) {
-        const end = Date.now() + Math.min(Number(timeout) || 15, 120) * 1000;
-        let p = 0, previous = 0;
-        while (Date.now() < end) {
-          const { probability } = await predev(ctx, '/browser/check', { condition, page: await pageState(session).catch(() => '') || '(empty page)' });
-          p = gone ? 1 - probability : probability;
-          // Scores wobble by ~0.05 between identical calls: accept one clear yes or two likely ones in a row.
-          if (p >= 0.85 || (p >= 0.7 && previous >= 0.7)) return `Condition ${gone ? 'no longer true' : 'met'} (p=${p.toFixed(2)}).\n${await pageLine(info, session)}`;
-          previous = p;
-          await sleep(2000);
-        }
-        throw new Error(`Timed out after ${timeout}s; last p=${p.toFixed(2)} for: ${condition}`);
-      }
       const checks = [];
       if (text) checks.push(`(document.body?.innerText || '').includes(${JSON.stringify(text)})`);
       if (selector) checks.push(`!!document.querySelector(${JSON.stringify(selector)})`);
       if (url) checks.push(`location.href.includes(${JSON.stringify(url)})`);
-      const expression = `${gone ? '!' : ''}(${checks.join(' && ')})`;
+      if (condition) {
+        const literal = checks.length ? '(' + checks.join(' && ') + ')' : null;
+        const end = Date.now() + Math.min(Number(timeout) || 15, 120) * 1000;
+        let p = 0, previous = 0, last, finalCheck = false, nextCheck = 0;
+        while (Date.now() < end) {
+          if (literal) {
+            const ok = await evaluate(session, 'document.readyState === "loading" || !document.body ? null : ' + literal, Math.max(1, end - Date.now()));
+            if (ok !== true) {
+              if (ok === false && gone) return 'Combined condition no longer true.';
+              previous = 0;
+              last = undefined;
+              await sleep(Math.max(0, Math.min(200, end - Date.now())));
+              continue;
+            }
+          }
+          const page = await pageState(session, end);
+          const left = end - Date.now();
+          if (left <= 0) break;
+          const final = left <= 1000;
+          if ((page !== last || previous >= 0.7 || (final && !finalCheck)) && Date.now() >= nextCheck) {
+            const { probability } = await predev(ctx, '/browser/check', { condition, page }, end);
+            if (!Number.isFinite(probability) || probability < 0 || probability > 1) throw new Error('Page check unavailable.');
+            if (Date.now() > end) break;
+            p = gone ? 1 - probability : probability;
+            // A verdict belongs to its evidence, never a subsequent page.
+            if (p >= 0.7 && ((await pageState(session, end)) !== page ||
+                (literal && !await evaluate(session, literal, Math.max(1, end - Date.now()))))) {
+              previous = 0;
+              last = undefined;
+              await sleep(Math.max(0, Math.min(200, end - Date.now())));
+              continue;
+            }
+            if (Date.now() > end) break;
+            if (p >= 0.85 || (p >= 0.7 && previous >= 0.7 && last === page)) return `Condition ${gone ? 'no longer true' : 'met'} (p=${p.toFixed(2)}).\n${await pageLine(info, session)}`;
+            previous = p;
+            last = page;
+            finalCheck ||= final;
+            nextCheck = Date.now() + 500;
+          }
+          await sleep(Math.max(0, Math.min(300, end - Date.now())));
+        }
+        throw new Error(`Timed out after ${timeout}s; last p=${p.toFixed(2)} for: ${condition}`);
+      }
+      const expression = `${gone ? "document.readyState !== 'loading' && !!document.body && !" : ''}(${checks.join(' && ')})`;
       const end = Date.now() + Math.min(Number(timeout) || 15, 120) * 1000;
       while (Date.now() < end) {
-        if (await evaluate(session, expression, 5000).catch(() => false)) return `Condition met.\n${await pageLine(info, session)}`;
-        await sleep(300);
+        if (await evaluate(session, expression, Math.max(1, Math.min(5000, end - Date.now()))).catch(() => false)) return `Condition met.\n${await pageLine(info, session)}`;
+        await sleep(Math.max(0, Math.min(300, end - Date.now())));
       }
       // A selector that never matched is usually a guess at the site's markup: show what the page has.
       const hint = selector && !gone ? await inPage(session, `noMatch(${JSON.stringify(selector)})`, 10000).catch(() => '') : '';
@@ -1240,7 +1471,7 @@ const TOOLS = [
   },
   {
     name: 'chrome_upload',
-    description: 'Attach local files (absolute paths) to a file input, e.g. images for a post. Pass ref/selector/text of the button that opens the file picker (the native dialog is suppressed and the files go to the input it would have used), or omit them to use the first <input type=file> on the page. Refuses keys and credential files (~/.ssh, ~/.aws, ~/.predev, .env...) and Chrome\'s own data.',
+    description: 'Attach local files (absolute paths) to a file input, e.g. images for a post. Pass ref/selector/text of the button that opens the file picker (the native dialog is suppressed and the files go to the input it would have used), or omit them to use a single unambiguous file input on the page. Refuses keys and credential files (~/.ssh, ~/.aws, ~/.predev, .env...) and Chrome\'s own data.',
     inputSchema: {
       type: 'object', required: ['tab', 'files'],
       properties: {
@@ -1268,21 +1499,26 @@ const TOOLS = [
       })()`, 5000);
       await chrome.send('Page.setInterceptFileChooserDialog', { enabled: true }, session).catch(() => {});
       try {
-        // a selector that names a file input is used directly (hidden inputs can't be clicked)
-        const direct = args.selector ? await evaluate(session, `!!document.querySelector(${JSON.stringify(args.selector)})?.matches('input[type=file]')`, 5000).catch(() => false) : false;
-        if (direct) {
-          await evaluate(session, `window.__bridgeFileInput = document.querySelector(${JSON.stringify(args.selector)}); true`, 5000);
-        } else if (args.ref || args.selector || args.text) {
-          const hit = await inPage(session, `point(${target(args)})`);
+        const q = target(args);
+        const direct = await evaluate(session, PAGE_LIB + '\n!!(window.__bridgeFileInput = window.__agent.fileField(' + q + '))', 5000);
+        if (!direct) {
+          const token = crypto.randomUUID();
+          const hit = await inPage(session, `point(${q},${JSON.stringify(token)})`);
           if (hit.error) throw new Error(hit.error);
-          await click(session, hit.x, hit.y);
-          await sleep(600);
+          await click(session, hit.x, hit.y, 1, token);
+          const end = Date.now() + 600;
+          while (Date.now() < end && !await evaluate(session, '!!window.__bridgeFileInput', 1000)) await sleep(40);
         }
-        const found = await chrome.send('Runtime.evaluate', {
-          expression: `window.__bridgeFileInput || document.activeElement?.matches?.('input[type=file]') && document.activeElement || [...document.querySelectorAll('[role=dialog] input[type=file], [aria-modal=true] input[type=file]')].pop() || [...document.querySelectorAll('input[type=file]')].pop() || null`,
-        }, session, 5000);
+        const found = await chrome.send('Runtime.evaluate', { expression: 'window.__bridgeFileInput' }, session, 5000);
         const objectId = found.result?.objectId;
-        if (!objectId) throw new Error('No file input found. Pass the ref of the button that opens the file picker (chrome_snapshot), or a selector for the <input type=file>.');
+        if (!objectId) throw new Error('No file input confirmed. Pass a unique file input selector.');
+        const valid = await chrome.send('Runtime.callFunctionOn', {
+          objectId, returnByValue: true, functionDeclaration: `function () {
+            return this.isConnected && this.matches('input[type=file]:enabled') &&
+              !this.closest('[inert],[aria-disabled=true]') && (${files.length}===1 || this.multiple);
+          }`,
+        }, session, 5000);
+        if (valid.result?.value !== true) throw new Error('File input changed, disabled or incompatible.');
         await chrome.send('DOM.setFileInputFiles', { files, objectId }, session, 15000);
         const count = await chrome.send('Runtime.callFunctionOn', {
           objectId, functionDeclaration: 'function () { return this.files ? this.files.length : -1; }', returnByValue: true,
@@ -1290,7 +1526,7 @@ const TOOLS = [
         return `Attached ${files.length} file(s) (${files.map(f => path.basename(f)).join(', ')}); input now holds ${count}. Check the page shows them before posting.\n${await pageLine(info, session)}`;
       } finally {
         await chrome.send('Page.setInterceptFileChooserDialog', { enabled: false }, session).catch(() => {});
-        await evaluate(session, 'window.__bridgeUploadRestore && window.__bridgeUploadRestore()', 5000).catch(() => {});
+        await evaluate(session, 'delete window.__bridgeFileInput; window.__bridgeUploadRestore && window.__bridgeUploadRestore()', 5000).catch(() => {});
       }
     },
   },
@@ -1326,7 +1562,7 @@ function instructions(ctx = {}) {
       ? "The memory tools carry what the user told pre.dev to remember: their name, how they like to work, and each project's facts and conventions. Call memory_list before you answer or write anything, code, commit messages and tests included, with project set to the pre.dev project named like the folder you are in, and follow what it returns. Save lasting preferences the user states with memory_remember."
       : '',
     'Start with chrome_tabs (existing tabs) or chrome_open(profile, url).',
-    'Then chrome_snapshot for [eN] refs and chrome_click / chrome_type with those refs (re-snapshot after the page changes), or chrome_act to click/type an element described in plain words in one call.',
+    'Then chrome_snapshot for refs and chrome_click / chrome_type / chrome_fill_form with those refs (re-snapshot after the page changes), or chrome_act to click/type an element described in plain words in one call.',
     'To pull a list (search results, product cards, rows), call chrome_read with selector and links=true instead of writing chrome_eval.',
     ctx.apiKey ? '' : `chrome_act, plain-words waits${ctx.cloud === false ? '' : " and pre.dev's cloud tools (cloud browser agents, specs, plans)"} need a free pre.dev account, which is not signed in yet; if the user wants them, run \`npx -y @predotdev/mcp login\` in a terminal (it opens pre.dev in their browser; no restart needed).`,
     'Always pick the profile deliberately. Never enter passwords, payment or government ID details; ask the user to.',
