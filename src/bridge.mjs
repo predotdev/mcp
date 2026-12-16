@@ -242,12 +242,25 @@ function callerTools(header) {
   return own;
 }
 
+// The daemon serves multiple independent clients. Serialize only commands
+// that change a tab or its ref map. Reads and waits must allow progress.
+const tabTails = new Map();
 async function callTool(name, args, ctx, tools = {}) {
   const { TOOLS } = await loadTools(tools.file, tools.version);
   const tool = TOOLS.find(t => t.name === name);
   if (!tool) throw new Error(`Unknown tool ${name}`);
   await chrome.connect();
-  const result = await tool.run(args || {}, ctx);
+  const prefix = String(args?.tab || '').trim().toUpperCase();
+  const ids = prefix ? [...chrome.targets.keys()].filter(id => id.toUpperCase().startsWith(prefix)) : [];
+  const id = ids.length === 1 ? ids[0] : null;
+  const invoke = () => tool.run(args || {}, ctx);
+  let result;
+  if (id && !['chrome_wait','chrome_read','chrome_screenshot'].includes(name)) {
+    const job = (tabTails.get(id) || Promise.resolve()).then(invoke, invoke);
+    tabTails.set(id, job);
+    try { result = await job; }
+    finally { if (tabTails.get(id) === job) tabTails.delete(id); }
+  } else result = await invoke();
   return typeof result === 'string' ? { content: [{ type: 'text', text: result }] } : result;
 }
 
@@ -502,7 +515,7 @@ async function updateInstalledCopy() {
 const remote = createRemote({ version: PKG.version || '0.0.0' });
 
 // Tools that act on one tab. chrome_close is left out on purpose: closing needs the tab named.
-const TAB_TOOLS = new Set(['chrome_navigate', 'chrome_snapshot', 'chrome_click', 'chrome_type', 'chrome_act', 'chrome_press',
+const TAB_TOOLS = new Set(['chrome_navigate', 'chrome_snapshot', 'chrome_click', 'chrome_type', 'chrome_fill_form', 'chrome_act', 'chrome_press',
   'chrome_scroll', 'chrome_read', 'chrome_screenshot', 'chrome_wait', 'chrome_eval', 'chrome_upload', 'chrome_show']);
 
 function runMcp() {
