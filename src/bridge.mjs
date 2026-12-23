@@ -361,6 +361,7 @@ function shimCtx() {
   return {
     apiKey: String(process.env.PREDEV_API_KEY || saved.apiKey || cliLogin() || '').trim(),
     apiUrl: String(process.env.PREDEV_API_URL || saved.apiUrl || DEFAULT_API_URL).trim(),
+    keyFromEnv: Boolean(process.env.PREDEV_API_KEY),
     cloud: CLOUD,
   };
 }

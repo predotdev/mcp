@@ -516,6 +516,7 @@ npx -y @predotdev/mcp uninstall  # remove it from every agent and delete its fil
 | Chrome asks to allow again | Normal after Chrome restarts. Updates keep the approved connection, except a rare one that changes how the background process talks to Chrome. |
 | `Plain-words actions need a pre.dev account` | Run `npx -y @predotdev/mcp login`. No restart needed. |
 | `pre.dev rejected the saved key` | Run `npx -y @predotdev/mcp login` again. |
+| `pre.dev rejected the key in PREDEV_API_KEY` | Replace the key where this MCP server is configured, or remove it and run `npx -y @predotdev/mcp login`. Then restart the MCP server. |
 | A message about credits or subscribing | Your workspace is out of trial credits. Subscribe or top up at [pre.dev/billing](https://pre.dev/billing). |
 | Another server is already named `predev` | `setup` leaves it alone and registers this one as `pre-dev`. |
 | You had the hosted pre.dev MCP or an older `chrome` install | `setup` replaced it; this server has all of its tools. |
