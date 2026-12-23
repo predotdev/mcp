@@ -3,7 +3,7 @@
 //
 // The hosted server (https://api.pre.dev/mcp) speaks streamable HTTP without sessions: every
 // request is one POST, and the reply is JSON or a short event stream ending in the result.
-// Signed out, or on a plan without the hosted tools, they are still listed (from the public
+// Signed out, with a rejected key, or on a plan without the hosted tools, they are still listed (from the public
 // /mcp/info) and a call says how to unlock them, so the agent can tell the user.
 
 const LIST_TTL_MS = 10 * 60_000;
@@ -11,10 +11,15 @@ const LIST_TTL_MS = 10 * 60_000;
 const HIDDEN = new Set(['browser_task', 'browser_task_list', 'browser_task_get']);
 const SIGN_IN = 'Sign in to pre.dev (free) by running `npx -y @predotdev/mcp login` in a terminal; no restart needed.';
 
+const rejectedKey = ctx => ctx.keyFromEnv
+  ? 'pre.dev rejected the key in PREDEV_API_KEY. Replace it where this MCP server is configured, or remove it and run `npx -y @predotdev/mcp login` in a terminal, then restart this MCP server.'
+  : 'pre.dev rejected the saved key. Sign in again by running `npx -y @predotdev/mcp login` in a terminal; no restart needed.';
+
 class PlanRequired extends Error {}
+class KeyRejected extends Error {}
 
 export function createRemote({ version }) {
-  let cache = { key: null, at: 0, tools: [], locked: null };
+  let cache = { key: null, at: 0, tools: [], locked: null, rejected: false };
   let nextId = 0;
   const base = ctx => (ctx.apiUrl || 'https://api.pre.dev').replace(/\/+$/, '');
 
@@ -38,7 +43,9 @@ export function createRemote({ version }) {
       try { message = JSON.parse(text).message || ''; } catch {}
       // A valid key on a plan without the hosted tools: the message names the subscribe page.
       if (/subscription/i.test(message)) throw new PlanRequired(message);
-      throw new Error('pre.dev rejected the saved key. Sign in again by running `npx -y @predotdev/mcp login` in a terminal.');
+      // pre.dev also answers 401 when its own key check fails; that says nothing about the key.
+      if (/server error/i.test(message)) throw new Error(message);
+      throw new KeyRejected(rejectedKey(ctx));
     }
     const messages = (response.headers.get('content-type') || '').includes('text/event-stream')
       ? text.split('\n').filter(line => line.startsWith('data:')).map(line => { try { return JSON.parse(line.slice(5)); } catch { return null; } })
@@ -66,6 +73,7 @@ export function createRemote({ version }) {
     if (cache.key === key && Date.now() - cache.at < LIST_TTL_MS) return cache.tools;
     let tools = [];
     let locked = null;
+    let rejected = false;
     try {
       if (!key) {
         locked = SIGN_IN;
@@ -78,11 +86,16 @@ export function createRemote({ version }) {
       if (error instanceof PlanRequired) {
         locked = error.message;
         tools = await catalog(ctx, 'Needs a pre.dev plan; this account does not have one yet.').catch(() => []);
+      } else if (error instanceof KeyRejected) {
+        // Listed with the way back in: dropping them would leave no sign that the key stopped working.
+        locked = error.message;
+        rejected = true;
+        tools = await catalog(ctx, locked).catch(() => (cache.key === key ? cache.tools : []));
       } else if (cache.key === key) {
         return cache.tools;
       }
     }
-    cache = { key, at: Date.now(), tools, locked };
+    cache = { key, at: Date.now(), tools, locked, rejected };
     return tools;
   }
 
@@ -96,14 +109,21 @@ export function createRemote({ version }) {
     isError: true,
   });
 
+  const signInAgain = message => ({ content: [{ type: 'text', text: `${message}\nTell the user.` }], isError: true });
+
   // Specs and cloud browser runs can take minutes; the hosted tools return when they are done.
   async function callTool(ctx, name, args) {
     await listTools(ctx);
+    if (cache.rejected) return signInAgain(cache.locked);
     if (cache.locked) return offer(cache.locked);
     try {
       return await rpc(ctx, 'tools/call', { name, arguments: args || {} }, 15 * 60_000);
     } catch (error) {
       if (error instanceof PlanRequired) { cache.locked = error.message; return offer(error.message); }
+      if (error instanceof KeyRejected) {
+        cache.at = 0; // list again, so the tools say how to sign in
+        return signInAgain(error.message);
+      }
       throw error;
     }
   }
